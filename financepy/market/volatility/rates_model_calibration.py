@@ -23,7 +23,10 @@ cheap and expensive options count equally.
 A spec for the Hull-White model (HWTree) is provided in CALIBRATION_SPECS.
 Its swaption prices use Jamshidian's decomposition and its caplet prices
 use zero coupon bond options, both analytic, so each evaluation is cheap.
-Other models are added with a new entry or by passing a spec directly."""
+The Black-Derman-Toy spec fits constant log-short-rate volatility to
+European swaptions priced on the binomial tree. Keep the shift and the
+number of time steps fixed through model_kwargs. Other models are added
+with a new entry or by passing a spec directly."""
 
 from typing import Sequence, Union
 
@@ -34,6 +37,7 @@ from ...utils.error import FinError
 from ...utils.date import Date
 from ...utils.helpers import check_argument_types, label_to_string
 from ...market.curves.discount_curve import DiscountCurve
+from ...models.bdt_tree import BDTTree
 from ...models.hw_tree import HWTree
 
 ########################################################################################
@@ -98,6 +102,13 @@ class ModelCalibrationSpec:
 # and a >= 0, and handles a close to zero (the Ho-Lee limit).
 
 CALIBRATION_SPECS = {
+    BDTTree: ModelCalibrationSpec(
+        BDTTree,
+        param_names=("sigma",),
+        lower_bounds=(0.0,),
+        upper_bounds=(2.0,),
+        initial_values=(0.20,),
+    ),
     HWTree: ModelCalibrationSpec(
         HWTree,
         param_names=("sigma", "a"),

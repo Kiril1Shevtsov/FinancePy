@@ -26,6 +26,7 @@ from .ibor_swap import IborSwap
 from ...models.bdt_tree import BDTTree
 from ...models.bk_tree import BKTree
 from ...models.hw_tree import HWTree
+from ...models.hw_swaption_lsmc import price_hw_swaption_lsmc
 
 #########################################################################
 
@@ -103,26 +104,9 @@ class IborBermudanSwaption:
         discount curve. The choices of model are the Hull-White model,
         the Black-Karasinski model and the Black-Derman-Toy model."""
 
-        float_spread = 0.0
-
         check_curve_dt(value_dt, discount_curve)
 
-        # The underlying is a swap in which we pay the fixed amount
-        self.underlying_swap = IborSwap(
-            self.exercise_dt,
-            self.maturity_dt,
-            self.fixed_leg_type,
-            self.fixed_cpn,
-            self.fixed_freq_type,
-            self.fixed_dc_type,
-            self.notional,
-            float_spread,
-            self.float_freq_type,
-            self.float_dc_type,
-            self.calendar_type,
-            self.bus_day_adjust_type,
-            self.date_gen_rule_type,
-        )
+        self.underlying_swap = self._make_underlying_swap()
 
         #  I need to do this to generate the fixed leg flows
         self.pv01 = self.underlying_swap.pv01(value_dt, discount_curve)
@@ -193,6 +177,98 @@ class IborBermudanSwaption:
             v = self.notional * v[0]
 
         return v
+
+    def _make_underlying_swap(self):
+        return IborSwap(
+            self.exercise_dt,
+            self.maturity_dt,
+            self.fixed_leg_type,
+            self.fixed_cpn,
+            self.fixed_freq_type,
+            self.fixed_dc_type,
+            self.notional,
+            0.0,
+            self.float_freq_type,
+            self.float_dc_type,
+            self.calendar_type,
+            self.bus_day_adjust_type,
+            self.date_gen_rule_type,
+        )
+
+    ######################################################################
+
+    def value_lsmc(
+        self,
+        value_dt: Date,
+        discount_curve: DiscountCurve,
+        model: HWTree,
+        num_paths: int = 20_000,
+        num_training_paths: int = 20_000,
+        seed=None,
+    ):
+        """Price under one-factor Hull-White via Longstaff-Schwartz simulation.
+
+        model supplies the volatility and mean reversion from an HWTree; the
+        tree is not built or mutated. This is a single-curve model with no
+        floating spread, as assumed by value(). Exercise is allowed on the
+        first exercise date and subsequent fixed coupon dates before maturity
+        (only the first date for a European). Returns (price, standard error)
+        in currency units. The underlying dates and accrual factors come from
+        the swap schedule; the model clock is actual days divided by 365.
+
+        The stopping rule is fitted on num_training_paths and evaluated on
+        num_paths independent paths. Its expected value is a lower bound
+        on the optimal exercise value; a finite simulation need not be below
+        that value. The standard error is conditional on the fitted rule; it
+        does not measure the loss from using a suboptimal rule. Pass a
+        nonnegative integer seed to reproduce the simulation.
+
+        Reference: Longstaff and Schwartz (2001), doi:10.1093/rfs/14.1.113.
+        """
+        check_curve_dt(value_dt, discount_curve)
+        if value_dt > self.exercise_dt:
+            raise FinError("Valuation date is after first exercise")
+        if not isinstance(model, HWTree):
+            raise FinError("Longstaff-Schwartz valuation requires a Hull-White model")
+        if not (np.isfinite(model.a) and np.isfinite(model.sigma)
+                and model.a >= 0.0 and model.sigma >= 0.0):
+            raise FinError("Invalid Hull-White parameters")
+        for count in (num_paths, num_training_paths):
+            if not isinstance(count, (int, np.integer)) or count < 2:
+                raise FinError("Training and valuation require at least two paths each")
+        if seed is not None and (not isinstance(seed, (int, np.integer)) or seed < 0):
+            raise FinError("Seed must be a nonnegative integer or None")
+        if not np.isfinite(self.notional) or self.notional <= 0.0:
+            raise FinError("Notional must be finite and positive")
+        if self.exercise_type not in (ExerciseTypes.BERMUDAN, ExerciseTypes.EUROPEAN):
+            raise FinError("Unsupported exercise type for Longstaff-Schwartz")
+        if self.fixed_leg_type not in (SwapTypes.PAY, SwapTypes.RECEIVE):
+            raise FinError("Fixed leg must be payer or receiver")
+
+        if not np.isfinite(self.fixed_cpn):
+            raise FinError("Fixed coupon must be finite")
+
+        fixed_leg = self._make_underlying_swap().fixed_leg
+        dates = [self.exercise_dt, *fixed_leg.payment_dts]
+        times = np.array([(dt - value_dt) / G_DAYS_IN_YEAR for dt in dates])
+        if np.any(np.diff(times) <= 0.0):
+            raise FinError("Exercise and payment dates must be strictly increasing")
+        df_today = discount_curve.df(value_dt)
+        dfs = discount_curve.df(dates)
+        if not np.isfinite(df_today) or df_today <= 0.0:
+            raise FinError("Valuation-date discount factor must be finite and positive")
+        dfs = dfs / df_today
+        if np.any(~np.isfinite(dfs)) or np.any(dfs <= 0.0):
+            raise FinError("Discount factors must be finite and positive")
+
+        coupons = self.fixed_cpn * np.asarray(fixed_leg.year_fracs)
+        num_exercises = len(times) - 1 if self.exercise_type == ExerciseTypes.BERMUDAN else 1
+        side = 1.0 if self.fixed_leg_type == SwapTypes.PAY else -1.0
+        price, error = price_hw_swaption_lsmc(
+            times, dfs, coupons, num_exercises, model.a, model.sigma, side,
+            num_training_paths, num_paths, seed,
+        )
+        return price * self.notional, error * self.notional
 
     ######################################################################
 

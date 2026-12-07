@@ -69,8 +69,10 @@ def test_model_cir():
     )
 
     assert round(p, 4) == 0.7935
-    assert round(p_mc1, 4) == 0.7868
-    assert round(p_mc2, 4) == 0.7870
-    assert round(p_mc3, 4) == 0.7868
-    assert round(p_mc4, 4) == 0.7863
-    assert round(p_mc5, 4) == 0.7932
+    # The seeded paths are unchanged; remove the extra initial half-step
+    # discount factor exp(-r0 * dt / 2) in the old Monte Carlo prices.
+    assert round(p_mc1, 4) == 0.7877
+    assert round(p_mc2, 4) == 0.7880
+    assert round(p_mc3, 4) == 0.7877
+    assert round(p_mc4, 4) == 0.7873
+    assert round(p_mc5, 4) == 0.7942

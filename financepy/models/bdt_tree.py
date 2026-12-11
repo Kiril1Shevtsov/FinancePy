@@ -33,87 +33,82 @@ def option_exercise_types_to_int(option_exercise_type: ExerciseTypes) -> int:
 ########################################################################################
 
 
-@njit(fastmath=True, cache=True)
-def f(
-    x0: float,
-    m: int,
-    q_matrix: np.ndarray,
-    rt: np.ndarray,
-    df_end: float,
-    dt: float,
-    sigma: float,
-    shift: float = 0.0,
-) -> float:
-
-    # x0 is the middle value of the shifted short-rate (r + shift) on the tree
-    midm = int(m / 2)
-    x_node = x0
-    rt[m, midm] = x_node - shift
-
-    for i in range(midm, 0, -1):
-        x_node = x_node * np.exp(-2.0 * sigma * np.sqrt(dt))
-        rt[m, i - 1] = x_node - shift
-
-    x_node = x0
-    for i in range(midm + 1, m + 1, 1):
-        x_node = x_node * np.exp(2.0 * sigma * np.sqrt(dt))
-        rt[m, i] = x_node - shift
-
-    sum_inner = 0.0
-    for i in range(0, m + 1):
-        r = rt[m, i]
-        next_period_df = np.exp(-r * dt)
-        q = q_matrix[m, i]
-        sum_inner += q * next_period_df
-
-    obj_fn = sum_inner - df_end
-    return obj_fn
+@njit(cache=True)
+def _discount_step_residual(log_level, weights, spacing, target, use_loss):
+    """Return an increasing residual and its derivative in log-rate space."""
+    middle = (len(weights) - 1) // 2
+    value = 0.0
+    slope = 0.0
+    for i, weight in enumerate(weights):
+        log_z = log_level + (i - middle) * spacing
+        # exp(-exp(log_z)) and its derivative have both underflowed here.
+        if log_z > 7.0:
+            if use_loss:
+                value += weight
+            continue
+        z = np.exp(log_z)
+        if use_loss and z < 0.5:
+            loss = -np.expm1(-z)
+            discount = 1.0 - loss
+            value += weight * loss
+        else:
+            discount = np.exp(-z)
+            value += weight * (1.0 - discount if use_loss else discount)
+        slope += weight * z * discount
+    return (value - target if use_loss else target - value), slope
 
 
 ########################################################################################
 
 
-@njit(fastmath=True, cache=True)
-def search_root(
-    x0: float,
-    m: int,
-    q_matrix: np.ndarray,
-    rt: np.ndarray,
-    df_end: float,
-    dt: float,
-    sigma: float,
-    shift: float = 0.0,
-) -> float:
-    """Search for the root of the function using a numerical method."""
-    max_iter = 50
-    max_error = 1e-10
+@njit(cache=True)
+def _fit_discount_step(weights, df_end, dt, spacing, shift, seed):
+    """Fit the shifted short-rate row to the next Arrow-Debreu price."""
+    mass = np.sum(weights)
+    if df_end <= 0.0 or not np.isfinite(df_end) or mass <= 0.0 or not np.isfinite(mass):
+        raise FinError("Discount factors must be finite and positive.")
 
-    if abs(x0) < 1e-10:
-        x1 = 1e-4
+    # Fit E[exp(-dt * (r + shift))] under the normalized state prices.
+    # Use log1p on adjacent factors to retain the small forward discount.
+    if df_end > 0.5 * mass:
+        log_target = np.log1p((df_end - mass) / mass) - shift * dt
     else:
-        x1 = x0 * 1.0001
+        log_target = np.log(df_end) - np.log(mass) - shift * dt
+    if log_target >= 0.0:
+        raise FinError("Short rate plus shift must be positive.")
 
-    f0 = f(x0, m, q_matrix, rt, df_end, dt, sigma, shift)
-    f1 = f(x1, m, q_matrix, rt, df_end, dt, sigma, shift)
+    # At these endpoints all node discounts bound the target on the same
+    # side. Taking logs makes the bracket independent of rate magnitude.
+    # If sigma is zero, the endpoints coincide and give the exact solution.
+    center = np.log(-log_target)
+    middle = (len(weights) - 1) // 2
+    lo = center - (len(weights) - 1 - middle) * spacing
+    hi = center + middle * spacing
+    if lo == hi:
+        return lo
 
-    for _ in range(0, max_iter):
-
-        df = f1 - f0
-
-        if abs(df) < 1e-14:
-            raise FinError("Search for alpha fails due to zero derivative")
-
-        x = x1 - f1 * (x1 - x0) / df
-        x = max(x, 1e-10)  # require positivity
-
-        x0, f0 = x1, f1
-        x1 = x
-        f1 = f(x1, m, q_matrix, rt, df_end, dt, sigma, shift)
-
-        if abs(f1) <= max_error:
-            return x1
-
-    raise FinError("Search root derivative FAILED to find alpha.")
+    # For a target close to one, compare the discount losses directly.
+    use_loss = log_target > -np.log(2.0)
+    target = mass * (-np.expm1(log_target) if use_loss else np.exp(log_target))
+    eps = np.finfo(np.float64).eps
+    level = min(max(seed, lo), hi)
+    for iteration in range(256):
+        error, slope = _discount_step_residual(level, weights, spacing, target, use_loss)
+        if abs(error) <= 8.0 * eps * target:
+            return level
+        if error < 0.0:
+            lo = level
+        else:
+            hi = level
+        midpoint = lo + 0.5 * (hi - lo)
+        if hi - lo <= 8.0 * eps * max(1.0, abs(midpoint)):
+            return midpoint
+        candidate = level - error / slope if slope > 0.0 else midpoint
+        # Regular bisections guarantee progress even for saturated nodes.
+        if (iteration >= 7 and iteration % 4 == 3) or not lo < candidate < hi:
+            candidate = midpoint
+        level = candidate
+    raise FinError("Could not fit the BDT discount factor within its bracket.")
 
 
 ########################################################################################
@@ -603,7 +598,7 @@ def callable_puttable_bond_tree_fast(
 ########################################################################################
 
 
-@njit(cache=True, fastmath=True)
+@njit(cache=True)
 def build_tree_fast(
     sigma: float,
     tree_times: np.ndarray,
@@ -611,88 +606,49 @@ def build_tree_fast(
     discount_factors: np.ndarray,
     shift: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Unlike the BK and HW Trinomial trees, this Tree is packed into the lower
-    diagonal of a square matrix because of its binomial nature. This means
-    that the indexing of the arrays is different."""
-
-    tree_maturity = tree_times[-1]
-    dt = tree_maturity / (num_time_steps + 1)
-
-    # The short rate goes out one step extra to have the final short rate
-    # as it follows HW code, but I am not sure if this is needed. EXAMINE
-    # NOTE HW code uses this to have short rate at expiry, so it can use
-    # analytical solutions for the zero coupon bond price
-    # This is the shifted BDT model so x = log(r + shift)
-
-    # Some implementations use continuous compounding. Does not affect results.
-    # Useful if you want to make direct comparisons of the tree.
-    cont_compounded = True
+    """Build a binomial tree packed into the lower triangle of square arrays."""
+    dt = tree_times[-1] / (num_time_steps + 1)
+    if not np.isfinite(dt) or dt <= 0.0:
+        raise FinError("Tree time step must be finite and positive.")
+    log_dt = np.log(dt)
+    spacing = 2.0 * sigma * np.sqrt(dt)
+    if not np.isfinite(spacing):
+        raise FinError("BDT node spacing is outside floating-point range.")
 
     qq = np.zeros(shape=(num_time_steps + 2, num_time_steps + 2))
     rt = np.zeros(shape=(num_time_steps + 2, num_time_steps + 2))
 
-    if discount_factors[1] <= 0.0:
-        raise FinError("Discount factors must be positive.")
-
-    if cont_compounded:
-        r0 = -np.log(discount_factors[1]) / dt
-    else:
-        r0 = (1.0 / discount_factors[1] - 1.0) / dt
-
-    x0 = r0 + shift
-    if x0 <= 0.0:
+    df_first = discount_factors[1]
+    if not np.isfinite(df_first) or df_first <= 0.0:
+        raise FinError("Discount factors must be finite and positive.")
+    r0 = -np.log(df_first) / dt
+    if r0 + shift <= 0.0:
         raise FinError("Short rate plus shift must be positive.")
 
+    log_level = np.log(r0 + shift) + log_dt
     rt[0, 0] = r0
     qq[0, 0] = 1.0
+    qq[1, 0] = 0.5 * df_first
+    qq[1, 1] = 0.5 * df_first
 
-    if cont_compounded:
-        qq[1, 0] = 0.50 * np.exp(-rt[0, 0] * dt)
-        qq[1, 1] = 0.50 * np.exp(-rt[0, 0] * dt)
-    else:
-        qq[1, 0] = 0.50 / ((1.0 + rt[0, 0]) ** dt)
-        qq[1, 1] = 0.50 / ((1.0 + rt[0, 0]) ** dt)
-
-    # The short rate goes out one step extra to have the final short rate
-    # as it follows HW code, but I am not sure if this is needed. EXAMINE
+    # The last short-rate row also fits the extra discount factor beyond
+    # tree maturity, as in the other short-rate trees.
     for m in range(1, num_time_steps + 1):
+        # Keep the seed on the same centered log-rate grid as the last row.
+        log_level += 0.5 * spacing if m % 2 == 0 else -0.5 * spacing
+        log_level = _fit_discount_step(
+            qq[m, : m + 1], discount_factors[m + 1], dt, spacing, shift, log_level
+        )
+        for i in range(m + 1):
+            r = np.exp(log_level + (i - m // 2) * spacing - log_dt) - shift
+            if not np.isfinite(r):
+                raise FinError("BDT short rate is outside floating-point range.")
+            rt[m, i] = r
+            state_price = 0.5 * qq[m, i] * np.exp(-r * dt)
+            qq[m + 1, i] += state_price
+            qq[m + 1, i + 1] += state_price
 
-        df_end = discount_factors[m + 1]
-        if df_end <= 0.0:
-            raise FinError("Discount factors must be positive.")
-
-        max_df_end = 0.0
-        for i in range(0, m + 1):
-            max_df_end += qq[m, i]
-        max_df_end *= np.exp(shift * dt)
-
-        if df_end >= max_df_end:
-            raise FinError("Short rate plus shift must be positive.")
-
-        x0 = search_root(x0, m, qq, rt, df_end, dt, sigma, shift)
-
-        if cont_compounded:
-            qq[m + 1, 0] = 0.50 * qq[m, 0] * np.exp(-rt[m, 0] * dt)
-        else:
-            qq[m + 1, 0] = 0.50 * qq[m, 0] / ((1.0 + rt[m, 0]) ** dt)
-
-        for n in range(1, m + 1):
-
-            if cont_compounded:
-                qq[m + 1, n] = 0.50 * qq[m, n - 1] * np.exp(
-                    -rt[m, n - 1] * dt
-                ) + 0.50 * qq[m, n] * np.exp(-rt[m, n] * dt)
-            else:
-                qq[m + 1, n] = 0.50 * qq[m, n - 1] / (
-                    (1.0 + rt[m, n - 1]) ** dt
-                ) + 0.50 * qq[m, n] / ((1.0 + rt[m, n]) ** dt)
-
-        if cont_compounded:
-            qq[m + 1, m + 1] = 0.50 * qq[m, m] * np.exp(-rt[m, m] * dt)
-        else:
-            qq[m + 1, m + 1] = 0.50 * qq[m, m] / ((1.0 + rt[m, m]) ** dt)
-
-    return (qq, rt, dt)
+    return qq, rt, dt
 
 
 ########################################################################################
@@ -715,6 +671,8 @@ class BDTTree:
         if sigma < 0.0:
             raise FinError("Negative volatility not allowed.")
 
+        if not np.isfinite(sigma) or not np.isfinite(shift):
+            raise FinError("Volatility and shift must be finite.")
         self.sigma = sigma
 
         if num_time_steps < 3:

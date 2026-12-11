@@ -114,6 +114,16 @@ def test_draw_is_non_negative():
         assert r >= 0.0
 
 
+def test_exact_transition_is_absorbed_at_zero_when_b_is_zero():
+    """The zero-degree chi-square mixture component is a point mass."""
+    scheme = CIRNumericalSchemeTypes.EXACT.value
+
+    assert draw(0.0, A, 0.0, SIGMA, 0.25) == 0.0
+    path = rate_path_mc(0.0, A, 0.0, SIGMA, 1.0, 0.25, SEED, scheme)
+    np.testing.assert_array_equal(path, np.zeros(5))
+    assert zero_price_mc(0.0, A, 0.0, SIGMA, 1.0, 0.25, 10, SEED, scheme) == 1.0
+
+
 @pytest.mark.parametrize(
     "scheme",
     [

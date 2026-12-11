@@ -146,7 +146,11 @@ def draw(rt: float, a: float, b: float, sigma: float, dt: float) -> float:
         r = c * (x + (z + np.sqrt(ll)) ** 2)
     else:
         n = np.random.poisson(ll / 2.0)
-        x = np.random.chisquare(d + 2.0 * n)
+        degrees = d + 2.0 * n
+        # The zero-degree component of the Poisson mixture is a point mass.
+        if degrees == 0.0:
+            return 0.0
+        x = np.random.chisquare(degrees)
         r = c * x
 
     return max(r, 0.0)
